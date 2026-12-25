@@ -3,6 +3,33 @@
 本项目所有显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),
 版本遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-25
+
+### OCR：全 ONNX 本地栈成为默认
+
+- `rapid_layout` / `rapid_table` 全 ONNX 栈替换 Paddle 默认依赖；Paddle 保留为显式回退。
+- 新增 OpenCV 有线表快路径（OCR 行覆盖率 <85% 时回退神经网络）与 RapidTable 懒加载；版面适配、方向/表头增强。
+- `pymupdf4llm` 确认有文字层的 PDF 默认 `use_ocr=False`（显式 `ocr_dpi` 或 `MDC_PYMUPDF_OCR=1` 仍启用）；限制 ONNX/PyMuPDF 后台线程。
+- 默认 worker 预算改为 0.7 GiB/worker、硬上限 6；ETA 默认 7s/页（单 worker +3s、多 worker +8s）。前台 OCR 默认不限页数，vision 默认不再按页数强制换轨。
+
+### 交付与后处理
+
+- 交付 Markdown 默认清理 PAGE 锚点、印章、合并占位与溯源注释，保留真实失败占位。
+- 修复粘连日期时间（`2026-12-1800:00` → `2026-12-18 00:00`）。
+- 中文段内硬换行合并增加短行/编号/字段保护；逗号、顿号、闭括号纳入可续行边界。
+- 跨页续表合并吸收断行孤字；封面重复标题去重；同文档域名 `1/l` 自洽校正；复选框风险提示；增量写限频。
+- `README.agent.md` 更新全 ONNX 栈 ETA 说明。
+
+### 测试与基线
+
+- `node --test` 248/248 通过；`npm run test:py` 通过；`golden --check` 无退化（4 个可用样本，其余因缺样本或 slow 类别跳过）。
+- 更新 CJK、ETA/worker、OCR 交付清理测试与 4 个样本的 golden 基线；新增短行保护、粘连日期时间、内部注释清理用例。
+
+### 行为变化与已知限制
+
+- 交付稿不再默认包含 PAGE 锚点/溯源注释；需要检查原始页锚点的内部路径须显式传 `keepPageComments:true`（底层 `createOcrRun` 选项）。
+- 成功产物默认不再含 PAGE 锚点，因此再次默认调用不会命中按锚点自动复用（按全新转换处理）；该行为本次未改，留待后续评估。
+
 ## [1.0.6] - 未发布
 
 ### docx 中文公文编号恢复为 Markdown 标题
