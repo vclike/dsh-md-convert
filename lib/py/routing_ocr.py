@@ -37,15 +37,362 @@ os.environ.setdefault("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT", "false")
 import numpy as np
 import pypdfium2 as pdfium
 
-# 渲染/输入图片最大边长(像素): PP-OCRv5/RapidOCR 在 ~72-144dpi 精度足够,
-# 大图直接送入检测器会让 CPU 推理慢一个量级。
-MAX_SIDE = 1600
+# 渲染/输入图片最大边长(像素): 实测 1280px 与 1600px 在扫描件字数完全一致且提速 ~15%;
+# 可经 DSH_OCR_MAX_SIDE=1600 覆盖(极小字号场景)。
+MAX_SIDE = int(os.environ.get("DSH_OCR_MAX_SIDE") or 1280)
 LAYOUT_THRESHOLD = 0.3
 
-# 路由表: 版面标签 → 路由
-ROUTE_TITLE = {"paragraph_title", "doc_title", "table_title", "chart_title"}  # 标题 → ##
-ROUTE_TEXT = {"text", "abstract", "content", "reference", "footnote", "aside_text", "algorithm"}  # 正文段落
+# 路由表: 版面标签 → 路由 (兼容 PP-DocLayoutV2 25 类与 PP-DocLayout-L)
+ROUTE_TITLE = {"paragraph_title", "doc_title", "table_title", "chart_title", "figure_title"}  # 标题 → ##
+ROUTE_TEXT = {
+    "text", "abstract", "content", "reference", "reference_content",
+    "footnote", "aside_text", "algorithm", "vertical_text", "vision_footnote",
+}  # 正文段落
 ROUTE_TEXT_ALL = ROUTE_TITLE | ROUTE_TEXT
+FORMULA_LABELS = {"formula", "formula_title", "display_formula", "inline_formula"}
+STAMP_LABELS = {"seal", "stamp"}
+
+
+def _detect_ort_threads():
+    """读取每 worker 线程配额(DSH_OCR_THREADS / MDC_OCR_THREADS)。0=未指定。"""
+    for key in ("DSH_OCR_THREADS", "MDC_OCR_THREADS"):
+        val = os.environ.get(key)
+        if val:
+            try:
+                n = int(val)
+                if n > 0:
+                    return n
+            except ValueError:
+                pass
+    return 0
+
+
+def _detect_ort_gpu():
+    """安全探测 ONNX Runtime GPU 可用性(兼容外接显卡坞热插拔:未连接自动退回 CPU,绝不报错)。
+
+    返回 (use_cuda: bool, use_dml: bool)。可通过 DSH_OCR_DEVICE=cpu|cuda|dml|auto 覆写。
+    """
+    pref = (os.environ.get("DSH_OCR_DEVICE") or "auto").strip().lower()
+    if pref == "cpu":
+        return False, False
+    try:
+        import onnxruntime as ort
+        providers = ort.get_available_providers()
+    except Exception:
+        return False, False
+    if pref in ("auto", "cuda") and "CUDAExecutionProvider" in providers:
+        # 实测显卡坞是否真在线(避免装了 onnxruntime-gpu 但拔掉显卡坞时初始化异常)
+        try:
+            import subprocess
+            r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=3)
+            if r.returncode == 0 and b"GPU" in r.stdout:
+                return True, False
+        except Exception:
+            pass
+    if pref in ("auto", "dml") and "DmlExecutionProvider" in providers:
+        return False, True
+    return False, False
+
+
+def _ort_engine_cfg(threads=0, use_cuda=False, use_dml=False):
+    cfg = {}
+    if threads > 0:
+        cfg["intra_op_num_threads"] = threads
+        cfg["inter_op_num_threads"] = 1
+    if use_cuda:
+        cfg["use_cuda"] = True
+    elif use_dml:
+        cfg["use_dml"] = True
+    return cfg
+
+
+class _RapidLayoutAdapter:
+    """将 rapid_layout.RapidLayout 适配为与 paddleocr.LayoutDetection 一致的 predict() 接口。"""
+
+    def __init__(self, threshold=LAYOUT_THRESHOLD, threads=0, use_cuda=False, use_dml=False):
+        from rapid_layout import RapidLayout, RapidLayoutInput, ModelType
+        model_name = (os.environ.get("DSH_OCR_LAYOUT_MODEL") or "pp_doc_layoutv2").strip().lower()
+        model_map = {
+            "pp_doc_layoutv2": ModelType.PP_DOC_LAYOUTV2,
+            "pp_doc_layoutv3": ModelType.PP_DOC_LAYOUTV3,
+            "doclayout_docstructbench": ModelType.DOCLAYOUT_DOCSTRUCTBENCH,
+        }
+        mt = model_map.get(model_name, ModelType.PP_DOC_LAYOUTV2)
+        eng_cfg = _ort_engine_cfg(threads, use_cuda, use_dml)
+        try:
+            self._eng = RapidLayout(cfg=RapidLayoutInput(
+                model_type=mt, conf_thresh=threshold, engine_cfg=eng_cfg,
+            ))
+        except Exception:
+            if use_cuda or use_dml:
+                # 显卡坞拔出/驱动异常时无感降级 CPU
+                self._eng = RapidLayout(cfg=RapidLayoutInput(
+                    model_type=mt, conf_thresh=threshold, engine_cfg=_ort_engine_cfg(threads),
+                ))
+            else:
+                raise
+
+    def predict(self, img_arr):
+        res = self._eng(img_arr)
+        boxes_out = []
+        raw_boxes = getattr(res, "boxes", None)
+        names = getattr(res, "class_names", None) or []
+        scores = getattr(res, "scores", None)
+        if raw_boxes is not None and len(raw_boxes) > 0:
+            for i, b in enumerate(raw_boxes):
+                lbl = str(names[i]) if i < len(names) else "text"
+                sc = float(scores[i]) if scores is not None and i < len(scores) else 1.0
+                boxes_out.append({
+                    "label": lbl,
+                    "score": sc,
+                    "coordinate": [float(b[0]), float(b[1]), float(b[2]), float(b[3])],
+                })
+        return [{"boxes": boxes_out}]
+
+
+def _cluster_coords(vals, tol=10.0):
+    """将相近的网格线坐标聚类为中心值列表(升序)。"""
+    if not vals:
+        return []
+    sv = sorted(vals)
+    clusters = [[sv[0]]]
+    for v in sv[1:]:
+        if v - clusters[-1][-1] <= tol:
+            clusters[-1].append(v)
+        else:
+            clusters.append([v])
+    return [sum(c) / len(c) for c in clusters]
+
+
+def extract_wired_table_opencv(crop_arr, txts, bxs):
+    """OpenCV 有线表格快路径(~15-25ms): 形态学格线 → 连通域单元格 → 覆盖率守卫 → Markdown 网格。
+
+    准确性守卫:
+      - 仅当检测到 >=2 行且 >=2 列, 且裁图内 OCR 文本行至少 85% 落入单元格时才采纳;
+      - 否则返回 None,由调用方无缝回退到 RapidTable(SLANet_plus) 神经网络识别,绝不静默丢字;
+      - 若检出单列表格(文本框),返回 "__TEXTBOX__" 交给递归版面分析。
+    """
+    try:
+        import cv2
+    except Exception:
+        return None
+    H, W = crop_arr.shape[:2]
+    if H < 40 or W < 40:
+        return None
+
+    gray = cv2.cvtColor(crop_arr, cv2.COLOR_RGB2GRAY)
+    bw = cv2.adaptiveThreshold(~gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, -2)
+
+    h_len = max(15, W // 35)
+    v_len = max(15, H // 35)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
+    h_lines = cv2.dilate(cv2.erode(bw, h_kernel), h_kernel)
+    v_lines = cv2.dilate(cv2.erode(bw, v_kernel), v_kernel)
+    # 轻微水平/垂直闭运算,桥接扫描件细线上的 2-3px 断口(防止相邻行单元格穿透合并)
+    h_lines = cv2.morphologyEx(h_lines, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1)))
+    v_lines = cv2.morphologyEx(v_lines, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 7)))
+
+    # 轻微膨胀桥接交叉点
+    grid = cv2.add(h_lines, v_lines)
+    grid = cv2.dilate(grid, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)), iterations=1)
+
+    # 必须有竖线(至少 2 列)且有横线或跨页竖向分栏线
+    if int(np.count_nonzero(v_lines)) < H * 1.5:
+        return None
+    if int(np.count_nonzero(h_lines)) < W * 0.4 and int(np.count_nonzero(v_lines)) < H * 2.5:
+        return None
+
+    # 表格外框
+    ys_nz, xs_nz = np.where(grid > 0)
+    if len(xs_nz) == 0:
+        return None
+    gx1, gx2 = int(xs_nz.min()), int(xs_nz.max())
+    gy1, gy2 = int(ys_nz.min()), int(ys_nz.max())
+    if (gx2 - gx1) < W * 0.45 or (gy2 - gy1) < H * 0.45:
+        return None
+
+    # 封闭外框四边(跨页切断的表格常缺顶边或底边,封口后连通域能把跨页单行多列表也精准切格)
+    sub_grid = grid[gy1:gy2 + 1, gx1:gx2 + 1].copy()
+    sub_grid[0:2, :] = 255
+    sub_grid[-2:, :] = 255
+    sub_grid[:, 0:2] = 255
+    sub_grid[:, -2:] = 255
+
+    # 反转网格求封闭白色连通域 = 真实单元格(天然免疫单元格内文字/噪点,支持合并单元格)
+    sub_inv = cv2.bitwise_not(sub_grid)
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(sub_inv, connectivity=4)
+    gw, gh = gx2 - gx1 + 1, gy2 - gy1 + 1
+    cells = []
+    for i in range(1, num_labels):
+        cx0 = int(stats[i, cv2.CC_STAT_LEFT])
+        cy0 = int(stats[i, cv2.CC_STAT_TOP])
+        cw = int(stats[i, cv2.CC_STAT_WIDTH])
+        ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if cw < 16 or ch < 12:
+            continue
+        if cw > gw * 0.96 and ch > gh * 0.96:
+            continue
+        cells.append((gx1 + cx0, gy1 + cy0, gx1 + cx0 + cw, gy1 + cy0 + ch))
+
+    if len(cells) < 2:
+        return None
+
+    # 聚类行/列边界(紧凑横表行高约 20px,行容差取 6px 防误并相邻行)
+    row_tops = _cluster_coords([c[1] for c in cells], tol=6.0)
+    # 过滤仅出现在极少数行(如单行内嵌复选框/子框)的伪列边界,避免 3 列表被误拆成 4 列
+    raw_col_lefts = _cluster_coords([c[0] for c in cells], tol=10.0)
+    if len(row_tops) >= 4 and len(raw_col_lefts) >= 3:
+        min_col_hits = max(2, int(len(row_tops) * 0.25))
+        col_lefts = [
+            cx for cx in raw_col_lefts
+            if sum(1 for c in cells if abs(c[0] - cx) <= 12.0) >= min_col_hits
+        ]
+        if len(col_lefts) < 2:
+            col_lefts = raw_col_lefts
+    else:
+        col_lefts = raw_col_lefts
+    nrows, ncols = len(row_tops), len(col_lefts)
+    if ncols == 1:
+        return "__TEXTBOX__"
+    # 允许 1 行×多列(跨页超长单行表格,如占满整页的评分标准续表)
+    if nrows < 1 or ncols < 2:
+        return None
+
+    # 收集落在裁图内的 OCR 行并检查覆盖率
+    in_lines = []
+    for line, box in zip(txts, bxs):
+        s = str(line).strip() if line else ""
+        if not s:
+            continue
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+        if not xs or not ys:
+            continue
+        cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
+        if 0 <= cx <= W and 0 <= cy <= H:
+            in_lines.append((cx, cy, s))
+
+    cell_texts = [[] for _ in cells]
+    matched = 0
+    pad = 4.0
+    for cx, cy, s in in_lines:
+        hit = False
+        for i, (x1, y1, x2, y2) in enumerate(cells):
+            if (x1 - pad) <= cx <= (x2 + pad) and (y1 - pad) <= cy <= (y2 + pad):
+                cell_texts[i].append((cy, cx, s))
+                matched += 1
+                hit = True
+                break
+        if not hit:
+            pass
+
+    # 覆盖率守卫: OCR 行 >= 3 且命中率 < 85% → 拒收 OpenCV, 回退神经网络
+    if len(in_lines) >= 3 and (matched / float(len(in_lines))) < 0.85:
+        return None
+
+    # 装配到 nrows × ncols 网格
+    import re as _re
+    grid_rows = [[""] * ncols for _ in range(nrows)]
+    for i, (x1, y1, x2, y2) in enumerate(cells):
+        ri = min(range(nrows), key=lambda k: abs(row_tops[k] - y1))
+        ci = min(range(ncols), key=lambda k: abs(col_lefts[k] - x1))
+        items = sorted(cell_texts[i], key=lambda t: (round(t[0] / 8.0), t[1]))
+        txt = " ".join(t[2] for t in items).replace("|", "\\|").strip()
+        # 窄单元格内大数字折行拼接还原(如 `13000 0` → `130000`, `10000 0` → `100000`)
+        if _re.match(r"^\d{3,}\s+\d{1,2}$", txt):
+            txt = _re.sub(r"\s+", "", txt)
+        if grid_rows[ri][ci] and txt:
+            grid_rows[ri][ci] += " " + txt
+        elif txt:
+            grid_rows[ri][ci] = txt
+
+    # 去掉全空行(1 行×多列续表保留,补分隔行以合法 Markdown 表格形态参与跨页合并)
+    grid_rows = [r for r in grid_rows if any(c.strip() for c in r)]
+    if not grid_rows:
+        return None
+    lines = ["| " + " | ".join(r) + " |" for r in grid_rows]
+    sep = "| " + " | ".join(["---"] * ncols) + " |"
+    return "\n".join([lines[0], sep] + lines[1:])
+
+
+def _html_table_to_md(html_str):
+    """将 SLANet_plus 输出的 HTML <table> 解析为标准 Markdown 管道表格(支持 colspan/rowspan)。"""
+    from html.parser import HTMLParser
+
+    class _P(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows = []
+            self._cur_row = None
+            self._in_cell = False
+            self._cell_txt = []
+            self._colspan = 1
+            self._rowspan = 1
+
+        def handle_starttag(self, tag, attrs):
+            t = tag.lower()
+            if t == "tr":
+                self._cur_row = []
+            elif t in ("td", "th") and self._cur_row is not None:
+                self._in_cell = True
+                self._cell_txt = []
+                d = dict(attrs)
+                try:
+                    self._colspan = max(1, int(d.get("colspan", 1)))
+                except Exception:
+                    self._colspan = 1
+                try:
+                    self._rowspan = max(1, int(d.get("rowspan", 1)))
+                except Exception:
+                    self._rowspan = 1
+
+        def handle_data(self, data):
+            if self._in_cell:
+                self._cell_txt.append(data)
+
+        def handle_endtag(self, tag):
+            t = tag.lower()
+            if t in ("td", "th") and self._in_cell:
+                txt = " ".join("".join(self._cell_txt).split()).replace("|", "\\|")
+                self._cur_row.append((txt, self._colspan, self._rowspan))
+                self._in_cell = False
+            elif t == "tr" and self._cur_row is not None:
+                if self._cur_row:
+                    self.rows.append(self._cur_row)
+                self._cur_row = None
+
+    p = _P()
+    p.feed(html_str or "")
+    if not p.rows:
+        return ""
+    # 展开 rowspan / colspan
+    grid = []
+    spans = {}  # (r, c) -> text
+    max_cols = 0
+    for r_idx, raw_row in enumerate(p.rows):
+        row = []
+        c_idx = 0
+        for txt, cspan, rspan in raw_row:
+            while (r_idx, c_idx) in spans:
+                row.append(spans.pop((r_idx, c_idx)))
+                c_idx += 1
+            for dc in range(cspan):
+                val = txt if dc == 0 else ""
+                row.append(val)
+                for dr in range(1, rspan):
+                    spans[(r_idx + dr, c_idx + dc)] = ""
+            c_idx += cspan
+        while (r_idx, c_idx) in spans:
+            row.append(spans.pop((r_idx, c_idx)))
+            c_idx += 1
+        max_cols = max(max_cols, len(row))
+        grid.append(row)
+    if max_cols <= 1:
+        return "__TEXTBOX__"
+    lines = ["| " + " | ".join(r + [""] * (max_cols - len(r))) + " |" for r in grid]
+    sep = "| " + " | ".join(["---"] * max_cols) + " |"
+    return "\n".join([lines[0], sep] + lines[1:])
 
 
 def _cap_max_side(pil):
@@ -191,64 +538,220 @@ def adaptive_pad(region, all_boxes):
     return max(0, min(pad, int(gap_cap)))
 
 
+def heading_prefix(label, text):
+    """按版面标签与中文编号层级生成 Markdown 标题前缀(章 H2 → 节/条/一、/1./附件 H3 → (一)/1.1 H4)。"""
+    import re as _re
+    s = (text or "").strip()
+    if label == "doc_title" or _re.match(r"^第[一二三四五六七八九十百\d]+章", s):
+        return "## "
+    if _re.match(r"^(?:[（(][一二三四五六七八九十\d]+[）)]|\d+\.\d+)", s):
+        return "#### "
+    if _re.match(r"^(?:[一二三四五六七八九十百]+、|第[一二三四五六七八九十百\d]+[节条]|附件\s*[:：]?\s*\d+|\d+[、.．]\s*\S)", s):
+        return "### "
+    return "## "
+
+
 class RoutingOCR:
-    """路由 OCR 引擎(懒加载各子模型, 全局复用)"""
+    """路由 OCR 引擎(全 ONNX Runtime 优先 + OpenCV 有线表快路径 + 懒加载 + 自动 GPU/CPU 适配)"""
 
     def __init__(self):
-        from paddleocr import (
-            LayoutDetection,
-            TableClassification,
-            TableStructureRecognition,
-            TableCellsDetection,
-            FormulaRecognition,
-        )
         from rapidocr import RapidOCR
 
-        self.TableStructureRecognition = TableStructureRecognition
-        self.TableCellsDetection = TableCellsDetection
-        self.FormulaRecognition = FormulaRecognition
-        self.layout = LayoutDetection(model_name="PP-DocLayout-L", threshold=LAYOUT_THRESHOLD)
-        self.table_cls = TableClassification(model_name="PP-LCNet_x1_0_table_cls")
-        self.structs = {}    # wired/wireless → TableStructureRecognition
-        self.celldets = {}   # wired/wireless → TableCellsDetection
-        # v0.7.2 W3-5: 公式模型改为懒加载 —— PP-FormulaNet_plus-S 约 251MB,
-        # 无公式文档(绝大多数)不必加载;此前是 __init__ 急加载,与本类自称的
-        # "懒加载各子模型"不符(表格结构/单元格早已懒加载)。
-        self.formula = None
-        self.rapid = RapidOCR()
-        # v0.7.3 速度修复:整页一次 OCR 的上下文(None=逐区域模式)。
-        # 实测文本页 18 次区域调用 = 26s/页,其中 DBNet **检测被重复 18 次**;
-        # begin_page() 做一次整页检测+识别,区域/单元格再按几何复用同一批行。
+        self._threads = _detect_ort_threads()
+        self._use_cuda, self._use_dml = _detect_ort_gpu()
+        self._onnx_backend = False
+
+        # 版面分析: 优先 rapid_layout (ONNX PP-DocLayoutV2, CPU ~1s / 内存 ~250MB / 零 Paddle)
+        # 仅在未安装 rapid_layout 或显式 DSH_OCR_BACKEND=paddle 时回退 PaddleX
+        force_paddle = (os.environ.get("DSH_OCR_BACKEND") or "").strip().lower() == "paddle"
+        if not force_paddle:
+            try:
+                self.layout = _RapidLayoutAdapter(
+                    threshold=LAYOUT_THRESHOLD,
+                    threads=self._threads,
+                    use_cuda=self._use_cuda,
+                    use_dml=self._use_dml,
+                )
+                self._onnx_backend = True
+            except ImportError:
+                self._onnx_backend = False
+
+        self.TableStructureRecognition = None
+        self.TableCellsDetection = None
+        self.FormulaRecognition = None
+        self.table_cls = None
+        if not self._onnx_backend:
+            from paddleocr import (
+                LayoutDetection,
+                TableClassification,
+                TableStructureRecognition,
+                TableCellsDetection,
+                FormulaRecognition,
+            )
+            self.TableStructureRecognition = TableStructureRecognition
+            self.TableCellsDetection = TableCellsDetection
+            self.FormulaRecognition = FormulaRecognition
+            kw = {"cpu_threads": self._threads} if self._threads > 0 else {}
+            try:
+                self.layout = LayoutDetection(model_name="PP-DocLayout-L", threshold=LAYOUT_THRESHOLD, **kw)
+            except TypeError:
+                self.layout = LayoutDetection(model_name="PP-DocLayout-L", threshold=LAYOUT_THRESHOLD)
+            try:
+                self.table_cls = TableClassification(model_name="PP-LCNet_x1_0_table_cls", **kw)
+            except TypeError:
+                self.table_cls = TableClassification(model_name="PP-LCNet_x1_0_table_cls")
+
+        self.structs = {}    # wired/wireless → TableStructureRecognition (仅 Paddle 回退用)
+        self.celldets = {}   # wired/wireless → TableCellsDetection (仅 Paddle 回退用)
+        self._rapid_table = None  # 懒加载 RapidTable(SLANet_plus ONNX)
+        self.formula = None       # 懒加载公式引擎
+        self._page_scores = None
+
+        # RapidOCR 显式下发 ORT 线程配额 + GPU 自动加速(显卡坞拔出/缺 cuDNN 时无感降级 CPU)
+        use_cls = os.environ.get("DSH_OCR_USE_CLS") == "1"
+        rapid_params = {"Global.use_cls": use_cls}
+        if self._threads > 0:
+            rapid_params["EngineConfig.onnxruntime.intra_op_num_threads"] = self._threads
+            rapid_params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        if self._use_cuda:
+            rapid_params["EngineConfig.onnxruntime.use_cuda"] = True
+        elif self._use_dml:
+            rapid_params["EngineConfig.onnxruntime.use_dml"] = True
+        try:
+            self.rapid = RapidOCR(params=rapid_params)
+        except Exception:
+            if self._use_cuda or self._use_dml:
+                rapid_params.pop("EngineConfig.onnxruntime.use_cuda", None)
+                rapid_params.pop("EngineConfig.onnxruntime.use_dml", None)
+                self._use_cuda = False
+                self._use_dml = False
+                self.rapid = RapidOCR(params=rapid_params)
+            else:
+                raise
+
+        # 整页一次 OCR 上下文(None=逐区域模式)
         self._page_lines = None
-        self._per_region = os.environ.get("DSH_OCR_PER_REGION") == "1"  # A/B 与回退开关
-        # v0.7.13: 公式识别失败计数(产物里只留中性占位,真实原因走这里 → warnings)
+        self._per_region = os.environ.get("DSH_OCR_PER_REGION") == "1"
         self._formula_errors = 0
         self._formula_first_error = None
 
     def begin_page(self, img_pil):
-        """整页一次 RapidOCR,供本页所有区域/单元格复用(v0.7.3)。
-
-        为什么:worker 扩展实验证明"加 worker 无效"(2/4/6/8 路墙钟 168~179s,吞吐恒 ~21s/页)
-        —— 单页 CPU 已吃满机器;而单页耗时的 44.6% 是**每区域一次** rapid() 调用
-        (36 次/2 页,每次 1.44s),每次都重做检测。整页检测一次即可,识别次数不变。
-        `DSH_OCR_PER_REGION=1` 可强制回旧行为(A/B 与出问题时的回退)。
-        """
+        """整页一次 RapidOCR,供本页所有区域/单元格复用。"""
         self._page_lines = None
+        self._page_scores = None
         if self._per_region:
             return
         res = self.rapid(np.array(img_pil))
         txts = getattr(res, "txts", None)
         boxes = getattr(res, "boxes", None)
+        scores = getattr(res, "scores", None)
         self._page_lines = (list(txts) if txts is not None else [],
                             list(boxes) if boxes is not None else [])
+        self._page_scores = list(scores) if scores is not None else [1.0] * len(self._page_lines[0])
+
+    def _ocr_stats(self):
+        """统计当前 _page_lines 的横/竖框数量与平均置信度(零额外计算)。"""
+        if not self._page_lines:
+            return 0, 0, 0.0, 0
+        txts, boxes = self._page_lines
+        scores = self._page_scores or []
+        horiz = vert = chars = 0
+        for t, b in zip(txts, boxes):
+            s = str(t).strip() if t else ""
+            if not s:
+                continue
+            chars += len(s)
+            xs = [float(p[0]) for p in b]
+            ys = [float(p[1]) for p in b]
+            w = max(xs) - min(xs)
+            h = max(ys) - min(ys)
+            if h > w * 1.4:
+                vert += 1
+            elif w > h * 1.4:
+                horiz += 1
+        avg_sc = (sum(float(x) for x in scores) / len(scores)) if scores else 0.0
+        return horiz, vert, avg_sc, chars
+
+    def auto_orient_page(self, img_pil):
+        """自动检测并纠偏 90°/270°/180° 旋转扫描页(正常正向页零额外开销)。
+
+        原理: 先做一次整页 RapidOCR(begin_page),按检测框宽高比判断:
+          - 正常正向页(horiz >= vert 且 avg_score >= 0.85): 直接复用结果, 0ms 额外耗时;
+          - 横排旋转页(vert > horiz 且 vert >= 3): 先试 rotate(270)(常见顺时针横表),
+            置信度 >= 0.95 且 horiz > vert 即秒采纳;否则再比 rotate(90) 取优;
+          - 倒置页(horiz >= 3 且 avg_score < 0.85): 试 rotate(180),置信度提升 > 0.08 才采纳。
+        返回 (纠偏后的 img_pil, 旋转角度 0|90|180|270);同时 self._page_lines 已就绪可直接复用。
+        """
+        self.begin_page(img_pil)
+        if self._per_region or self._page_lines is None:
+            return img_pil, 0
+        horiz, vert, avg_sc, chars = self._ocr_stats()
+
+        # 1) 横排旋转页(90°/270°): 竖框数明显多于横框数
+        if vert >= 3 and vert > horiz:
+            best_img, best_deg = img_pil, 0
+            best_lines, best_scores = self._page_lines, self._page_scores
+            best_rank = avg_sc * max(1, chars) * (0.5 if vert > horiz else 1.0)
+            for deg in (270, 90):
+                cand = img_pil.rotate(deg, expand=True)
+                self.begin_page(cand)
+                ch, cv, csc, cch = self._ocr_stats()
+                rank = csc * max(1, cch) * (1.2 if ch > cv else 0.5)
+                if ch > cv and rank > best_rank:
+                    best_img, best_deg = cand, deg
+                    best_lines, best_scores = self._page_lines, self._page_scores
+                    best_rank = rank
+                    # 快速通道: 270° 已经极高置信度且全为横框 → 无需再测 90°
+                    if deg == 270 and csc >= 0.95 and ch >= max(3, cv * 2):
+                        break
+            self._page_lines, self._page_scores = best_lines, best_scores
+            return best_img, best_deg
+
+        # 2) 倒置页(180°): 仅在低置信度时才试探
+        if horiz >= 3 and avg_sc < 0.85:
+            orig_lines, orig_scores = self._page_lines, self._page_scores
+            cand = img_pil.rotate(180, expand=True)
+            self.begin_page(cand)
+            _ch, _cv, csc, _cch = self._ocr_stats()
+            if csc > avg_sc + 0.08:
+                return cand, 180
+            self._page_lines, self._page_scores = orig_lines, orig_scores
+
+        return img_pil, 0
 
     def end_page(self):
         """清掉整页 OCR 上下文(keep 引用会白占内存)"""
         self._page_lines = None
+        self._page_scores = None
+
+    def rapid_table_engine(self):
+        """懒加载 RapidTable(SLANet_plus ONNX, use_ocr=False 不重复加载 RapidOCR)。"""
+        if self._rapid_table is None:
+            from rapid_table import RapidTable, RapidTableInput, ModelType
+            eng_cfg = _ort_engine_cfg(self._threads, self._use_cuda, self._use_dml)
+            try:
+                self._rapid_table = RapidTable(RapidTableInput(
+                    model_type=ModelType.SLANETPLUS,
+                    use_ocr=False,
+                    engine_cfg=eng_cfg,
+                ))
+            except Exception:
+                if self._use_cuda or self._use_dml:
+                    self._rapid_table = RapidTable(RapidTableInput(
+                        model_type=ModelType.SLANETPLUS,
+                        use_ocr=False,
+                        engine_cfg=_ort_engine_cfg(self._threads),
+                    ))
+                else:
+                    raise
+        return self._rapid_table
 
     def formula_engine(self):
         """公式模型按需加载(v0.7.2 W3-5),首次使用时构建并在本实例内复用。"""
         if self.formula is None:
+            if self.FormulaRecognition is None:
+                from paddleocr import FormulaRecognition
+                self.FormulaRecognition = FormulaRecognition
             self.formula = self.FormulaRecognition(model_name="PP-FormulaNet_plus-S")
         return self.formula
 
@@ -288,17 +791,132 @@ class RoutingOCR:
         for line, box in zip(txts, boxes):
             if not line or not str(line).strip():
                 continue
-            xs = [float(p[0]) for p in box]
-            ys = [float(p[1]) for p in box]
+            xs = [float(p[0]) + ox for p in box]
+            ys = [float(p[1]) + oy for p in box]
             if not xs or not ys:
                 continue
-            cx, cy = sum(xs) / len(xs) + ox, sum(ys) / len(ys) + oy  # 换算回页面坐标
+            cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)  # 换算回页面坐标
             if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
-                kept.append(str(line).strip())
-        return "\n".join(kept)
+                kept.append((min(xs), max(xs), min(ys), max(ys), cx, cy, str(line).strip()))
+        if not kept:
+            return ""
+        # 区域内局部双栏检测(如页尾无框左右两栏联系方式):
+        # 在区域中部 35%~65% 找一条竖直分割线,若左右各有 >=3 行且纵向重叠 >=50%,
+        # 且无行(除顶部单行标题外)横跨分割线 → 先输出顶部通栏行,再左栏、再右栏。
+        rw = max(1.0, rx2 - rx1)
+        if len(kept) >= 6 and rw >= 300:
+            best_cut = None
+            best_score = 0
+            for pct in range(38, 63, 2):
+                cut = rx1 + rw * (pct / 100.0)
+                cross = [it for it in kept if it[0] < cut - 6 and it[1] > cut + 6]
+                if len(cross) > 1:
+                    continue
+                left = [it for it in kept if it[4] <= cut and it not in cross]
+                right = [it for it in kept if it[4] > cut and it not in cross]
+                if len(left) >= 3 and len(right) >= 3:
+                    ly0, ly1 = min(it[2] for it in left), max(it[3] for it in left)
+                    ry0, ry1 = min(it[2] for it in right), max(it[3] for it in right)
+                    ov = max(0.0, min(ly1, ry1) - max(ly0, ry0))
+                    denom = max(1.0, min(ly1 - ly0, ry1 - ry0))
+                    if ov / denom >= 0.5:
+                        sc = min(len(left), len(right)) * (ov / denom)
+                        if sc > best_score:
+                            best_score = sc
+                            best_cut = cut
+            if best_cut is not None:
+                top_y = min(it[2] for it in kept if it[4] > best_cut)
+                top = [it for it in kept if it[3] <= top_y + 4 and it[4] <= best_cut]
+                # 顶部独立短标题(如 "7. 联系方式")放最前
+                top_set = set(id(it) for it in top)
+                left = [it for it in kept if id(it) not in top_set and it[4] <= best_cut]
+                right = [it for it in kept if id(it) not in top_set and it[4] > best_cut]
+                def _fmt_col(col):
+                    col = sorted(col, key=lambda it: (round(it[5] / 10.0), it[0]))
+                    return "\n".join(it[6] for it in col)
+                out_parts = []
+                if top:
+                    out_parts.append(_fmt_col(top))
+                out_parts.append(_fmt_col(left))
+                out_parts.append(_fmt_col(right))
+                return "\n\n".join(p for p in out_parts if p)
+        return "\n".join(it[6] for it in kept)
 
-    def table_full(self, crop, wired, depth=0, page_offset=None):
-        """表格: SLANet 结构 + RT-DETR 单元格 + 整表 RapidOCR 填格; 单列→递归版面"""
+    def _crop_ocr_lines(self, crop_arr, page_offset=None):
+        """获取表格裁图坐标系下的 (txts, bxs, scores),优先复用整页 OCR 结果。"""
+        if self._page_lines is not None and page_offset is not None:
+            txts, page_bxs = self._page_lines
+            scores = self._page_scores if self._page_scores is not None else [1.0] * len(txts)
+            off_x, off_y = page_offset
+            H, W = crop_arr.shape[:2]
+            out_t, out_b, out_s = [], [], []
+            for t, b, sc in zip(txts, page_bxs, scores):
+                if not t or not str(t).strip():
+                    continue
+                shifted = [[float(p[0]) - off_x, float(p[1]) - off_y] for p in b]
+                cx = sum(p[0] for p in shifted) / len(shifted)
+                cy = sum(p[1] for p in shifted) / len(shifted)
+                if -4 <= cx <= W + 4 and -4 <= cy <= H + 4:
+                    out_t.append(str(t).strip())
+                    out_b.append(shifted)
+                    out_s.append(float(sc) if sc is not None else 1.0)
+            return out_t, out_b, out_s
+        res = self.rapid(crop_arr)
+        txts = getattr(res, "txts", None)
+        bxs = getattr(res, "boxes", None)
+        scores = getattr(res, "scores", None)
+        t_list = [str(t).strip() for t in (txts if txts is not None else [])]
+        b_list = list(bxs) if bxs is not None else []
+        s_list = [float(s) for s in scores] if scores is not None else [1.0] * len(t_list)
+        return t_list, b_list, s_list
+
+    def table_full(self, crop, wired=None, depth=0, page_offset=None):
+        """表格识别双级快慢路径:
+          1. OpenCV 有线表快路径(~15-25ms, 85% OCR 覆盖率守卫) → 零错位管道表
+          2. RapidTable(SLANet_plus ONNX, ~80-190ms) → 无线表/复杂合并表兜底
+          3. PaddleX(SLANeXt + RT-DETR) → 仅当未安装 rapid_table 时兜底
+          4. 零丢字兜底: 所有表格引擎异常时输出裁图内 OCR 原文行
+        """
+        crop_arr = np.array(crop)
+        txts, bxs, scores = self._crop_ocr_lines(crop_arr, page_offset=page_offset)
+
+        # Tier 1: OpenCV 有线表快路径(带 85% OCR 覆盖率守卫)
+        cv_md = extract_wired_table_opencv(crop_arr, txts, bxs)
+        if cv_md == "__TEXTBOX__":
+            return self.textbox_to_md(crop, depth)
+        if cv_md:
+            return cv_md
+
+        # Tier 2: RapidTable (SLANet_plus ONNX, 复用整页 OCR 行,零重复检测)
+        if self._onnx_backend or self.TableStructureRecognition is None:
+            try:
+                rt = self.rapid_table_engine()
+                from rapid_table.utils.process_ocr import format_ocr_results
+                crop_bgr = crop_arr[:, :, ::-1].copy()
+                pred_structures, cell_bboxes = rt.table_structure([crop_bgr])
+                if txts and bxs:
+                    dt_boxes, rec_res = format_ocr_results(
+                        (np.array(bxs, dtype=np.float32), tuple(txts), tuple(scores)),
+                        crop_bgr.shape[0],
+                        crop_bgr.shape[1],
+                    )
+                    pred_htmls = rt.table_matcher(pred_structures, cell_bboxes, [dt_boxes], [rec_res])
+                    html = pred_htmls[0] if pred_htmls else ""
+                    md = _html_table_to_md(html)
+                    if md == "__TEXTBOX__":
+                        return self.textbox_to_md(crop, depth)
+                    if md:
+                        return md
+            except Exception:
+                pass
+            # 零丢字兜底: 不丢表格内的已识别文本
+            if txts:
+                return "\n".join(txts)
+            return "[表格:未检出单元格]"
+
+        # Tier 3: 旧 PaddleX 兜底(仅 DSH_OCR_BACKEND=paddle 或缺 rapid_table 时)
+        if wired is None:
+            wired = True
         key = "wired" if wired else "wireless"
         if key not in self.structs:
             self.structs[key] = self.TableStructureRecognition(
@@ -306,7 +924,7 @@ class RoutingOCR:
         if key not in self.celldets:
             self.celldets[key] = self.TableCellsDetection(
                 model_name="RT-DETR-L_wired_table_cell_det" if wired else "RT-DETR-L_wireless_table_cell_det")
-        st = self.structs[key].predict(np.array(crop))[0]
+        st = self.structs[key].predict(crop_arr)[0]
         nrows = 0
         row_widths = []
         for tok in st["structure"]:
@@ -319,27 +937,13 @@ class RoutingOCR:
                     row_widths[-1] += 1
         ncols = max(row_widths) if row_widths else 0
         if nrows == 0 or ncols == 0:
-            return "[表格:SLANet 结构异常]"
+            return "\n".join(txts) if txts else "[表格:SLANet 结构异常]"
         if ncols == 1:
-            # 单列表格 = 文本框 → 忽略表格识别, 递归看内部版面(标题由版面模型定)
             return self.textbox_to_md(crop, depth)
-        cells = sorted(self.celldets[key].predict(np.array(crop))[0]["boxes"],
+        cells = sorted(self.celldets[key].predict(crop_arr)[0]["boxes"],
                        key=lambda b: (b["coordinate"][1], b["coordinate"][0]))
         if not cells:
-            return "[表格:未检出单元格]"
-        if self._page_lines is not None and page_offset is not None:
-            # v0.7.3 速度修复:复用整页行 —— 把行坐标折算到表格裁图坐标系(与 cell 同系)
-            txts, page_bxs = self._page_lines
-            off_x, off_y = page_offset
-            bxs = [[(float(p[0]) - off_x, float(p[1]) - off_y) for p in b] for b in page_bxs]
-        else:
-            res = self.rapid(np.array(crop))
-            txts = getattr(res, "txts", None)
-            bxs = getattr(res, "boxes", None)
-            if txts is None:
-                txts = []
-            if bxs is None:
-                bxs = []
+            return "\n".join(txts) if txts else "[表格:未检出单元格]"
         cell_xy = [(b["coordinate"][0], b["coordinate"][1], b["coordinate"][2], b["coordinate"][3]) for b in cells]
         cell_texts = [[] for _ in cells]
         for line, box in zip(txts, bxs):
@@ -355,11 +959,9 @@ class RoutingOCR:
                     cell_texts[i].append(str(line).strip())
                     break
         texts = [" ".join(t) for t in cell_texts]
-        # v0.7.2 W-表格列序: 统一走几何装配 —— 旧主路径"按检测顺序每 ncols 个切一段"
-        # 会被同视觉行 y1 的 0.1~0.2px 差异打乱(实测 p4 16 行里 11 行列序错)。
         grid = cells_to_grid(cells, texts, nrows, ncols)
         if not grid:
-            return "[表格:未检出单元格]"
+            return "\n".join(txts) if txts else "[表格:未检出单元格]"
         width = max(len(r) for r in grid)
         lines = ["| " + " | ".join(list(r) + [""] * (width - len(r))) + " |" for r in grid]
         sep = "| " + " | ".join(["---"] * width) + " |"
@@ -406,37 +1008,53 @@ class RoutingOCR:
                 text = self.ocr_text_region(crop, b["coordinate"], x1, y1)
                 if label in ROUTE_TITLE:
                     if text.strip():
-                        parts.append("## " + text.strip().replace("\n", " ").strip())
+                        htxt = text.strip().replace("\n", " ").strip()
+                        parts.append(heading_prefix(label, htxt) + htxt)
                 elif text.strip():
                     parts.append(text.strip())
             elif label == "table":
                 try:
-                    cls_res = self.table_cls.predict(np.array(crop))[0]
-                    scores = cls_res["scores"][0]
-                    idx = int(np.argmax(scores))
-                    names = cls_res["label_names"]
-                    wired = bool(names[idx].startswith("wired")) if names and len(names) > idx else True
+                    wired = None
+                    if self.table_cls is not None:
+                        cls_res = self.table_cls.predict(np.array(crop))[0]
+                        scores = cls_res["scores"][0]
+                        idx = int(np.argmax(scores))
+                        names = cls_res["label_names"]
+                        wired = bool(names[idx].startswith("wired")) if names and len(names) > idx else True
                     parts.append(self.table_full(crop, wired, depth, page_offset=(x1, y1)))
                 except Exception as e:
                     parts.append("[表格识别失败: %s]" % str(e)[:80])
-            elif label in ("formula", "formula_title"):
+            elif label in FORMULA_LABELS:
                 try:
                     fres = self.formula_engine().predict(np.array(crop))
                     latex = fres[0]["rec_formula"]
                     parts.append("$$ %s $$" % latex)
                 except Exception as e:
-                    # v0.7.13: **不再把内部报错原文写进用户产物**。
-                    # 实证(OmniDocBench 中文页 ⑱):本机缺 `ftfy`(paddleocr 公式后处理依赖),
-                    # 每个公式都失败,产物里出现
-                    #   $$ [公式识别失败: 'NoneType' object has no attribute 'predict'] $$
-                    # 用户看到的是**内部实现细节**,既不可读也不可操作。
-                    # 改为:产物只留一个中性占位(表明"此处有公式但未识别"),
-                    # 真实原因走 warnings/notes 通道(那是诊断该去的地方)。
                     parts.append("$$[公式未识别]$$")
                     self._formula_errors += 1
                     self._formula_first_error = self._formula_first_error or (type(e).__name__ + ": " + str(e)[:120])
-            elif label in ("seal", "stamp"):
+            elif label in STAMP_LABELS:
                 parts.append("<!-- 印章 -->")
+        # 零漏字兜底(depth==0): 若版面模型漏检了某些非页眉/页脚/页码区域的文本行,
+        # 从整页 RapidOCR 中按 y 序补回,绝不因版面漏检静默丢失关键信息。
+        if depth == 0 and self._page_lines is not None and boxes:
+            txts, page_bxs = self._page_lines
+            all_coords = [b["coordinate"] for b in boxes]
+            missed = []
+            for line, bx in zip(txts, page_bxs):
+                s = str(line).strip() if line else ""
+                if not s:
+                    continue
+                xs = [float(p[0]) for p in bx]
+                ys = [float(p[1]) for p in bx]
+                if not xs or not ys:
+                    continue
+                cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
+                if not any(c[0] <= cx <= c[2] and c[1] <= cy <= c[3] for c in all_coords):
+                    missed.append((cy, cx, s))
+            if missed:
+                missed.sort(key=lambda t: (round(t[0] / 8.0), t[1]))
+                parts.append("\n".join(t[2] for t in missed))
         if own_page:
             self.end_page()
         return parts

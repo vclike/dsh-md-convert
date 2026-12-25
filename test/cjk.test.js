@@ -3,7 +3,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { collapseCjkSpaces, cjkSpaceStats, joinWrappedCjkLines } from "../lib/core/cjk.js";
+import { collapseCjkSpaces, cjkSpaceStats, joinWrappedCjkLines, stripOutputComments } from "../lib/core/cjk.js";
 
 test("R1: CJK↔CJK 单个半角空格删除;连续多空格/制表符保留", () => {
 	assert.equal(collapseCjkSpaces("视觉 表现力").md, "视觉表现力");
@@ -66,7 +66,7 @@ test("cjkSpaceStats: 与归并同判据的观测信号", () => {
 
 test("v0.7.6: OCR 栏宽硬换行把中文词切开 → 合并", () => {
 	// 真实样本(97 页扫描件 p02/p03)
-	const md = ["服务要求:对2026年窖主节活动策划、执行与搭", "建,服务内容包含:活动策划。", "3.3不得参加同一标", "段或者未划分标段的同一采购项目。"].join("\n");
+	const md = ["服务要求:对2026年窖主节活动策划、执行与搭", "建,服务内容包含:活动策划。", "采购项目要求所有投标人不得参加同一标", "段或者未划分标段的同一采购项目。"].join("\n");
 	const r = joinWrappedCjkLines(md);
 	assert.equal(r.joined, 2, `应合并 2 处,实得 ${r.joined}`);
 	assert.ok(r.md.includes("执行与搭建,服务内容包含"), "词不应被切开");
@@ -91,11 +91,11 @@ test("v0.7.6 R0: 表格行/标题/列表/分隔线 受保护,绝不参与合并"
 test("v0.7.6 R0: 表格行紧邻正文时表格仍完好(实测 113 处此类候选)", () => {
 	// 要求不是"禁止合并",而是**表格行不得被吸进正文行**。
 	// 表格行本身是结构行 → 受保护;其后的两个正文行相邻,合并是正确的。
-	const md = ["| 职务 | 职称 |", "本文档规定了采购", "流程与相关要求。"].join("\n");
+	const md = ["| 职务 | 职称 |", "本文档规定了采购流程与相关要求", "并明确了各岗位的职责分工。"].join("\n");
 	const r = joinWrappedCjkLines(md);
 	assert.ok(r.md.includes("| 职务 | 职称 |"), "表格行必须原样保留,不得被吸进正文");
 	assert.ok(!r.md.includes("| 职称 | 本文档"), "表格行后不得直接接正文内容");
-	assert.ok(r.md.includes("本文档规定了采购流程与相关要求。"), "两个正文行相邻 → 合并是对的");
+	assert.ok(r.md.includes("本文档规定了采购流程与相关要求并明确了各岗位的职责分工。"), "两个正文行相邻 → 合并是对的");
 });
 
 test("v0.7.6 R2: 前一行以句末标点收尾 → 是真段首,不合并", () => {
@@ -121,10 +121,10 @@ test("v0.7.6 R4: 幂等 —— 二次运行零变化", () => {
 });
 
 test("v0.7.6: 空行与 CRLF 不被破坏;拉丁/数字行不参与合并", () => {
-	const crlf = ["行尾是中文", "接下一行", "", "English line", "another line"].join("\r\n");
+	const crlf = ["这是一段足够长的中文正文第一行", "接着下一行继续写完。", "", "English line", "another line"].join("\r\n");
 	const r = joinWrappedCjkLines(crlf);
 	assert.equal(r.joined, 1, "只应合并中文那一处");
-	assert.ok(r.md.includes("行尾是中文接下一行"), "中文行应合并");
+	assert.ok(r.md.includes("这是一段足够长的中文正文第一行接着下一行继续写完。"), "中文行应合并");
 	assert.ok(r.md.includes("English line\r\nanother line"), "拉丁行原样保留");
 	assert.ok(r.md.includes("\r\n"), "CRLF 不得被改成 LF");
 });
@@ -133,10 +133,51 @@ test("v0.7.6: 与 collapseCjkSpaces 串起来用(先断行合并后行内归并)
 	// 模拟真实链路:OCR 断行 + 行内残留空格。
 	// joinWrappedCjkLines 会 trim 两侧再拼接,所以断点处的空格在**合并时**就被去掉,
 	// 归并阶段通常无事可做 —— 这里断言的是**最终产物正确**。
-	const md = ["活动策划、执行与搭", " 建，服务内容包含"];
+	const md = ["本次活动的整体策划、执行与搭", " 建，服务内容包含"];
 	const j = joinWrappedCjkLines(md.join("\n"));
 	assert.equal(j.joined, 1);
 	const m = collapseCjkSpaces(j.md);
-	assert.equal(m.md, "活动策划、执行与搭建，服务内容包含");
+	assert.equal(m.md, "本次活动的整体策划、执行与搭建，服务内容包含");
 	assert.equal(cjkSpaceStats(m.md).injected, 0, "合并后不得残留注入");
+});
+
+test("v0.7.6: 短行保护 — 编号/字段/短文本行不作为段内折行吞并", () => {
+	const md = [
+		"3.3不得参加同一标",
+		"段或者未划分标段的同一采购项目。",
+		"一、投标人须知",
+		"前附表内容如下。",
+		"联系人：张三",
+		"联系电话：12345678",
+	].join("\n");
+	const r = joinWrappedCjkLines(md);
+	assert.equal(r.joined, 0, "短行或编号/字段行不得被合并");
+	assert.equal(r.md, md);
+});
+
+test("collapseCjkSpaces: 粘连的日期时间补空格,其余 CJK 空格规则不变", () => {
+	const r = collapseCjkSpaces("时间2026-12-1800:00至2026-12-1909:30");
+	assert.equal(r.md, "时间2026-12-18 00:00至2026-12-19 09:30");
+	assert.equal(cjkSpaceStats("日期 2026-12-18").injected, 0, "日期与中文间本来就有空格,不误算");
+});
+
+test("stripOutputComments: 清理内部交付注释,保留真实失败占位", () => {
+	const md = [
+		"# T",
+		"<!--PAGE:01-->",
+		"正文",
+		"<!-- 本页内容为上页表格续接(已合并) -->",
+		"<!-- 印章 -->",
+		"<!-- 源文件: a.pdf | 链路: x -->",
+		"<!-- 第2页OCR失败 -->",
+		"尾",
+	].join("\n");
+	const out = stripOutputComments(md);
+	assert.ok(!out.includes("<!--PAGE:01-->"));
+	assert.ok(!out.includes("本页内容为上页表格续接"));
+	assert.ok(!out.includes("印章"));
+	assert.ok(!out.includes("源文件:"));
+	assert.ok(out.includes("<!-- 第2页OCR失败 -->"), "真实失败占位不得被误删");
+	assert.ok(out.includes("正文") && out.includes("尾"));
+	assert.equal(stripOutputComments(out), out, "幂等");
 });

@@ -103,11 +103,11 @@ test("assembleMd: 页号升序拼装 + 标题", () => {
 
 /* ---------------- ETA 标定(bench.md) ---------------- */
 
-test("estimateEtaSec: 默认均耗已按实测中位重标定(27s/页)", () => {
-	// v0.7.3 W3-8:实测 7 页真实扫描页 18.5~62.8s(中位 27.4),旧默认 15 偏乐观约 1.8×
-	assert.equal(estimateEtaSec(97, 1), Math.ceil(97 * 27));
-	assert.equal(estimateEtaSec(97, 4), Math.ceil((97 * 27) / 4) + 40);
-	assert.ok(estimateEtaSec(97, 1) > estimateEtaSec(97, 1, 15), "重标定后必须比旧默认更保守");
+test("estimateEtaSec: 全 ONNX 栈默认均耗 7s/页,含固定冷启开销", () => {
+	// 全 ONNX 栈 + OpenCV 有线表实测单 worker 均值 ~6.4s/页;默认 7s/页
+	assert.equal(estimateEtaSec(97, 1), Math.ceil(97 * 7) + 3);
+	assert.equal(estimateEtaSec(97, 4), Math.ceil((97 * 7) / 4) + 8);
+	assert.ok(estimateEtaSec(97, 1) < estimateEtaSec(97, 1, 15), "新栈应明显快于旧 15s/页标定");
 });
 
 test("adaptiveEtaSec: 用本次实测逐页耗时推算剩余;证据不足返回 null 不编数字", () => {
@@ -200,13 +200,13 @@ test("v0.7.4:同一链里多个空页块都要补说明(不止第一个)", () =>
 	assert.equal(out.split("\n").filter((l) => /^\|\s*---/.test(l.trim())).length, 1);
 });
 
-test("estimateEtaSec: workers=1 按页数×单页均耗;workers>1 加固定开销落标定区间;workers=0 按资源感知默认(F5)", () => {
-	// workers=1: 97×15 = 1455(bench 实测 1398s,偏差 +4%)(显式传 15 保持旧标定用例可回归)
-	assert.equal(estimateEtaSec(97, 1, 15), 1455);
-	// workers=4: 线性 364 + 开销 40 = 404 ∈ captain 标定区间 400-420s
+test("estimateEtaSec: workers=1 线性+3s;workers>1 线性并行+8s;workers=0 用资源感知默认", () => {
+	// workers=1: ceil(97×15) + 3s 冷启 = 1458
+	assert.equal(estimateEtaSec(97, 1, 15), 1458);
+	// workers=4: 线性 ceil(97×15/4)=364 + 8s 多 worker 冷启 = 372
 	const w4 = estimateEtaSec(97, 4, 15);
-	assert.equal(w4, 404);
-	assert.ok(w4 >= 400 && w4 <= 420, `workers=4 ETA ${w4}s 应落在 400-420s`);
+	assert.equal(w4, 372);
+	assert.ok(w4 > Math.ceil((97 * 15) / 4), "多 worker 必须计入模型冷启开销");
 	// 非法输入返回 null(调用方不承诺 etaSec)
 	assert.equal(estimateEtaSec(0, 4), null);
 	assert.equal(estimateEtaSec(-1, 4), null);
@@ -214,23 +214,24 @@ test("estimateEtaSec: workers=1 按页数×单页均耗;workers>1 加固定开�
 	// F5(v0.6.1): workers=0 → 按资源感知默认 defaultWorkers() 口径估算
 	// (旧 min(CPU,8) 口径与实际执行的 worker 数脱节,2026-10-05 事故后收紧)
 	const eff = defaultWorkers();
-	assert.equal(estimateEtaSec(97, 0, 15), Math.ceil((97 * 15) / eff) + (eff > 1 ? 40 : 0));
+	assert.equal(estimateEtaSec(97, 0, 15), Math.ceil((97 * 15) / eff) + (eff > 1 ? 8 : 3));
 	assert.ok(estimateEtaSec(97, 0, 15) < estimateEtaSec(97, 1, 15), "多核默认口径必须低于单 worker 口径");
 });
 
 /* ---------------- 资源感知默认 worker(v0.6.1) ---------------- */
 
-test("defaultWorkers: min(CPU, 4, 内存预算),内存未知回退上限,预算不足钳 1", () => {
+test("defaultWorkers: min(CPU, 6, 0.7GiB 内存预算/worker),内存未知回退 6,预算不足钳 1", () => {
 	const GB = 1024 ** 3;
-	// 22 核/32GB → min(22, 4, 12) = 4(2026-10-05 事故机:旧口径会给出 8)
-	assert.equal(defaultWorkers({ cpu: 22, totalMem: 32 * GB }), 4);
-	// 4GB 小内存机 → floor(4/2.5)=1
-	assert.equal(defaultWorkers({ cpu: 16, totalMem: 4 * GB }), 1);
-	// 8GB → floor(3.2)=3
-	assert.equal(defaultWorkers({ cpu: 8, totalMem: 8 * GB }), 3);
-	// 内存探查失败(0)→ 退化为 min(CPU, 4)
+	// 全 ONNX 栈实测每 worker ~0.5GB,预算按 0.7GiB 计;硬上限 6
+	// 22 核/32GB → min(22, floor(32/0.7)=45, 6) = 6
+	assert.equal(defaultWorkers({ cpu: 22, totalMem: 32 * GB }), 6);
+	// 4GB 小内存机 → floor(4/0.7)=5
+	assert.equal(defaultWorkers({ cpu: 16, totalMem: 4 * GB }), 5);
+	// 8GB → floor(8/0.7)=11,受 CPU 8 与硬上限 6 约束 = 6
+	assert.equal(defaultWorkers({ cpu: 8, totalMem: 8 * GB }), 6);
+	// 内存探查失败(0)→ 退化为 min(CPU, 6)
 	assert.equal(defaultWorkers({ cpu: 2, totalMem: 0 }), 2);
-	assert.equal(defaultWorkers({ cpu: 16, totalMem: 0 }), 4);
+	assert.equal(defaultWorkers({ cpu: 16, totalMem: 0 }), 6);
 	// 自定义上限
 	assert.equal(defaultWorkers({ cpu: 22, totalMem: 64 * GB, cap: 2 }), 2);
 	// 结果恒 ≥1
@@ -256,7 +257,7 @@ test("createOcrRun: 乱序 page 事件按锚点归位 + 同页重发覆盖(upser
 	const r = await createOcrRun({
 		python: "python", script: "parallel_ocr.py", pdf: "doc.pdf",
 		mdPath, statePath: join(dir, "doc.state.json"), progressPath: join(dir, "doc.progress.json"),
-		title: "# doc", spawnStreamImpl: makeFake(script),
+		title: "# doc", keepPageComments: true, spawnStreamImpl: makeFake(script),
 	});
 	assert.equal(r.ok, true);
 	const md = readFileSync(mdPath, "utf8");
@@ -286,7 +287,7 @@ test("createOcrRun: resume 预播种既有页,不丢不重", async () => {
 	const r = await createOcrRun({
 		python: "python", script: "p.py", pdf: "doc.pdf",
 		mdPath, statePath: join(dir, "doc.state.json"), progressPath: join(dir, "doc.progress.json"),
-		title: "# doc", resume: true, spawnStreamImpl: makeFake(script),
+		title: "# doc", resume: true, keepPageComments: true, spawnStreamImpl: makeFake(script),
 	});
 	assert.equal(r.ok, true);
 	const md = readFileSync(mdPath, "utf8");
@@ -311,7 +312,7 @@ test("createOcrRun: resume=false 全新语义清旧状态/进度", async () => {
 	assert.notEqual(progress.total, 99, "旧进度必须被覆盖");
 });
 
-test("createOcrRun: 成功时追加溯源注释", async () => {
+test("createOcrRun: 默认交付清理溯源注释与PAGE锚点", async () => {
 	const dir = tmpDir("meta");
 	const mdPath = join(dir, "doc.md");
 	const script = {
@@ -327,7 +328,9 @@ test("createOcrRun: 成功时追加溯源注释", async () => {
 		spawnStreamImpl: makeFake(script),
 	});
 	const md = readFileSync(mdPath, "utf8");
-	assert.ok(md.includes("<!-- 源文件: doc.pdf | 链路: parallel-ocr -->"));
+	assert.ok(!md.includes("<!-- 源文件: doc.pdf | 链路: parallel-ocr -->"), "交付物不应含内部溯源注释");
+	assert.ok(!md.includes("<!--PAGE:"), "交付物不应含内部PAGE锚点");
+	assert.ok(md.includes("x"), "正文必须保留");
 });
 
 test("createOcrRun: signal 中止 → 进程树终止 + cancelled", async () => {
@@ -375,7 +378,7 @@ test("createOcrRun: F3 收尾对账——state 标 done 而 md 缺页 → warnin
 	const r = await createOcrRun({
 		python: "python", script: "p.py", pdf: "doc.pdf",
 		mdPath, statePath, progressPath,
-		title: "# doc", resume: true, spawnStreamImpl: makeFake(script),
+		title: "# doc", resume: true, keepPageComments: true, spawnStreamImpl: makeFake(script),
 	});
 	assert.equal(r.ok, true, "对账属警告级,不判致命");
 	const reconWarning = (r.warnings ?? []).find((w) => w.includes("对账发现"));

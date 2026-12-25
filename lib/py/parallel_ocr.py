@@ -61,19 +61,22 @@ import numpy as np
 import pypdfium2 as pdfium
 from PIL import Image
 
-# routing_ocr.py 是参考实现,保留不动;此处复用其引擎与渲染口径
+# routing_ocr.py 是参考实现,此处复用其引擎、渲染口径与多栏阅读顺序
 from routing_ocr import (
+    FORMULA_LABELS,
+    LAYOUT_THRESHOLD,
     ROUTE_TEXT_ALL,
     ROUTE_TITLE,
-    LAYOUT_THRESHOLD,
+    STAMP_LABELS,
     RoutingOCR,
+    _RapidLayoutAdapter,
     _cap_max_side,
+    _detect_ort_gpu,
     adaptive_pad,
     dedup_regions,
+    heading_prefix,
+    order_boxes_by_columns,
 )
-
-FORMULA_LABELS = ("formula", "formula_title")
-STAMP_LABELS = ("seal", "stamp")
 
 
 # ---------------------------------------------------------------- stdio
@@ -98,10 +101,17 @@ def _log(msg):
     sys.stderr.flush()
 
 
-# ---------------------------------------------------------------- 资源感知默认 worker(v0.6.1)
+# ---------------------------------------------------------------- 资源感知默认 worker(全 ONNX 栈)
 
-_WORKER_MEM_BUDGET = 2.5 * 1024 ** 3  # 每 worker 内存预算: PP-DocLayout+SLANet+RapidOCR 实测 ~2.45GB 起(docs/bench.md)
-_WORKERS_HARD_CAP = 4                 # bench 只标定到 4;8 路并发曾致内存饱和+整机卡顿(2026-10-05 事故)
+def _has_rapid_layout():
+    import importlib.util
+    return importlib.util.find_spec("rapid_layout") is not None
+
+
+_ONNX_MODE = _has_rapid_layout() and (os.environ.get("DSH_OCR_BACKEND") or "").strip().lower() != "paddle"
+# 全 ONNX 栈每 worker 实测 ~0.4-0.6GB (vs 旧 Paddle ~2.45GB)
+_WORKER_MEM_BUDGET = (0.7 if _ONNX_MODE else 2.5) * 1024 ** 3
+_WORKERS_HARD_CAP = 6 if _ONNX_MODE else 4
 
 
 def _total_mem_bytes():
@@ -154,56 +164,45 @@ def _failed_page_md(no, err):
 # ---------------------------------------------------------------- worker
 
 _ENGINE = None  # worker 进程内全局,initializer 加载一次,跨任务复用
+_PDF_DOC = None
+_PDF_SCALE = 2.0
 
 
-def _init_worker():
-    """Pool initializer:每个 worker 进程**先钉住线程数**,再加载模型(Windows spawn 安全)。
-
-    v0.7.3 速度修复(实测,8 页真实扫描片段 / 22 核):
-      2 路: 单页中位 39.8s,页耗时合计 296s
-      4 路: 单页中位 70.9s,合计 521s
-      6 路: 单页中位 94.1s,合计 715s   ← worker 越多、单页越慢、总 CPU 工时越大
-    根因:此前本目录**完全没有线程控制** —— paddle/MKL/OpenMP 默认各自吃满所有核,
-    N 路 worker 就是 N×核数 线程互相抢(典型超订)。
-
-    线程数由父进程(Node)经 `DSH_OCR_THREADS` 下发,默认 floor(核数 / worker 数);
-    OMP/MKL 必须在 **import numpy/paddle 之前**生效,父进程 spawn 时就设好环境变量,
-    这里再兜底一次(直接命令行运行本脚本时没有父进程下发)。
-    """
+def _init_worker(pdf_path=None, scale=2.0):
+    """Pool initializer: 钉住线程数 + 加载模型 + 直接打开只读 PDF(零临时 PNG 磁盘 I/O)。"""
     n = int(os.environ.get("DSH_OCR_THREADS") or 0)
     if n > 0:
         for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
             os.environ.setdefault(k, str(n))
-        try:
-            import paddle
-            paddle.set_num_threads(n)
-        except Exception:
-            pass
-    global _ENGINE
+    global _ENGINE, _PDF_DOC, _PDF_SCALE
     t0 = time.time()
     _ENGINE = RoutingOCR()
-    _log("worker pid=%d 线程=%s 模型加载完成 (%.1fs)" % (os.getpid(), n or "auto", time.time() - t0))
+    if pdf_path:
+        _PDF_DOC = pdfium.PdfDocument(pdf_path)
+        _PDF_SCALE = float(scale)
+    dev = "cuda" if _ENGINE._use_cuda else ("dml" if _ENGINE._use_dml else "cpu")
+    backend = "onnx" if _ENGINE._onnx_backend else "paddle"
+    _log("worker pid=%d backend=%s dev=%s threads=%s 模型加载完成 (%.1fs)"
+         % (os.getpid(), backend, dev, n or "auto", time.time() - t0))
 
 
-def route_page_stats(engine, img_pil, boxes):
-    """RoutingOCR.route_page 的镜像实现(参考实现保持不动),逐区域路由并
-    顺带收集 stats: tables/formulas=区域计数(与 --probe 同口径),
-    textChars=文字+标题区域识别出的字符总数。
-
-    逻辑必须与 routing_ocr.route_page 保持一致;改动路由行为时两处同步。
-
-    v0.7.3 速度修复:整页先做**一次** RapidOCR(begin_page),所有区域/单元格复用这批行。
-    实测整改前文本页 36 次区域调用/2 页、每次 1.44s(每次都在重做 DBNet 检测),
-    占单页耗时 44.6%;而 worker 扩展实验证明"加 worker 完全无效"(2~8 路墙钟 168~179s),
-    故唯一的提速杠杆就是砍掉这份重复检测。
+def route_page_stats(engine, img_pil, boxes, already_ocred=False):
+    """RoutingOCR.route_page 的镜像实现,逐区域路由并收集 stats。
+    已同步修复多栏阅读顺序(order_boxes_by_columns)与零漏字兜底。
     """
     parts = []
     stats = {"tables": 0, "formulas": 0, "textChars": 0}
-    engine.begin_page(img_pil)
+    if not already_ocred:
+        engine.begin_page(img_pil)
     try:
-        for b in sorted(boxes, key=lambda x: (x["coordinate"][1], x["coordinate"][0])):
+        for b in order_boxes_by_columns(boxes, img_pil.width):
             label = b["label"]
             rx1, ry1, rx2, ry2 = [int(v) for v in b["coordinate"]]
+            # 防页眉/页脚误判: 落在正文区(y1 > 12% 页高 或 y2 < 88% 页高)的假 header/footer 按正文保留
+            if label == "header" and ry1 > img_pil.height * 0.12:
+                label = "text"
+            elif label == "footer" and ry2 < img_pil.height * 0.88:
+                label = "text"
             pad = adaptive_pad(b, boxes) if label in ROUTE_TEXT_ALL else 5
             x1, y1 = max(0, rx1 - pad), max(0, ry1 - pad)
             x2, y2 = min(img_pil.width, rx2 + pad), min(img_pil.height, ry2 + pad)
@@ -213,64 +212,102 @@ def route_page_stats(engine, img_pil, boxes):
                 if text.strip():
                     stats["textChars"] += len(text.strip())
                     if label in ROUTE_TITLE:
-                        parts.append("## " + text.strip().replace("\n", " ").strip())
+                        htxt = text.strip().replace("\n", " ").strip()
+                        parts.append(heading_prefix(label, htxt) + htxt)
                     else:
                         parts.append(text.strip())
             elif label == "table":
                 stats["tables"] += 1
                 try:
-                    cls_res = engine.table_cls.predict(np.array(crop))[0]
-                    scores = cls_res["scores"][0]
-                    idx = int(np.argmax(scores))
-                    names = cls_res["label_names"]
-                    wired = bool(names[idx].startswith("wired")) if names and len(names) > idx else True
-                    parts.append(engine.table_full(crop, wired, 0, page_offset=(x1, y1)))
+                    wired = None
+                    if engine.table_cls is not None:
+                        cls_res = engine.table_cls.predict(np.array(crop))[0]
+                        scores = cls_res["scores"][0]
+                        idx = int(np.argmax(scores))
+                        names = cls_res["label_names"]
+                        wired = bool(names[idx].startswith("wired")) if names and len(names) > idx else True
+                    tmd = engine.table_full(crop, wired, 0, page_offset=(x1, y1))
+                    parts.append(tmd)
+                    stats["textChars"] += len(tmd)
                 except Exception as e:
                     parts.append("[表格识别失败: %s]" % str(e)[:80])
             elif label in FORMULA_LABELS:
                 stats["formulas"] += 1
                 try:
-                    # v0.7.14 修复:必须走 `formula_engine()`,**不能**直接用 `engine.formula`。
-                    # 公式模型是懒加载的(routing_ocr.__init__ 里 `self.formula = None`,
-                    # 见 W3-5:251MB 不想急加载),而本函数此前直接取 `engine.formula`
-                    # —— 扫描件链路**从未调用过 formula_engine()**,该属性恒为 None,
-                    # 于是每个公式都抛 'NoneType' object has no attribute 'predict'。
-                    # 实测:装上 ftfy 后仍报同样的错 -> 根因不是缺依赖,而是**没初始化**。
-                    # routing_ocr.py 内部用的是 formula_engine(),所以只有扫描件链路受害。
                     fres = engine.formula_engine().predict(np.array(crop))
                     latex = fres[0]["rec_formula"]
                     parts.append("$$ %s $$" % latex)
                 except Exception as e:
-                    # v0.7.13: 产物只留中性占位,原因进 warnings —— 内部实现细节不该出现在用户产物里
                     parts.append("$$[公式未识别]$$")
                     stats["formula_failed"] = stats.get("formula_failed", 0) + 1
                     stats.setdefault("formula_first_error", type(e).__name__ + ": " + str(e)[:120])
             elif label in STAMP_LABELS:
                 parts.append("<!-- 印章 -->")
+        # 零漏字兜底: 若版面模型漏检了非页眉/页脚/页码区域的文本行,从整页 RapidOCR 补回
+        if engine._page_lines is not None and boxes:
+            txts, page_bxs = engine._page_lines
+            all_coords = [b["coordinate"] for b in boxes]
+            missed = []
+            for line, bx in zip(txts, page_bxs):
+                s = str(line).strip() if line else ""
+                if not s:
+                    continue
+                xs = [float(p[0]) for p in bx]
+                ys = [float(p[1]) for p in bx]
+                if not xs or not ys:
+                    continue
+                cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
+                if not any(c[0] <= cx <= c[2] and c[1] <= cy <= c[3] for c in all_coords):
+                    missed.append((cy, cx, s))
+            if missed:
+                missed.sort(key=lambda t: (round(t[0] / 8.0), t[1]))
+                recovered = "\n".join(t[2] for t in missed)
+                parts.append(recovered)
+                stats["textChars"] += len(recovered)
+        elif engine._page_lines is not None and not boxes:
+            # 极端情况: 版面模型未检出任何框但 RapidOCR 有字 → 全量保留,绝不产空页
+            txts, page_bxs = engine._page_lines
+            items = []
+            for line, bx in zip(txts, page_bxs):
+                s = str(line).strip() if line else ""
+                if not s:
+                    continue
+                ys = [float(p[1]) for p in bx]
+                xs = [float(p[0]) for p in bx]
+                items.append((sum(ys) / len(ys), sum(xs) / len(xs), s))
+            if items:
+                items.sort(key=lambda t: (round(t[0] / 8.0), t[1]))
+                recovered = "\n".join(t[2] for t in items)
+                parts.append(recovered)
+                stats["textChars"] += len(recovered)
     finally:
         engine.end_page()
     return parts, stats
 
 
-def _ocr_page(task):
-    """worker 任务: 渲染好的 PNG 路径 → 单页 md + stats。失败返回 error 字段。"""
-    no, png_path = task
+def _ocr_page(no):
+    """worker 任务: 页号 → 内存直接渲染 → 自动方向纠偏(90°/180°/270°) → 版面 + 路由 → 单页 md + stats。"""
     t0 = time.time()
     try:
-        img = Image.open(png_path).convert("RGB")
+        img = _cap_max_side(_PDF_DOC[no - 1].render(scale=_PDF_SCALE).to_pil().convert("RGB"))
+        img, rot_deg = _ENGINE.auto_orient_page(img)
         boxes = dedup_regions(_ENGINE.layout.predict(np.array(img))[0]["boxes"])
-        parts, stats = route_page_stats(_ENGINE, img, boxes)
+        parts, stats = route_page_stats(_ENGINE, img, boxes, already_ocred=True)
+        if rot_deg:
+            stats["rotated"] = rot_deg
         res = {
             "no": no,
             "md": page_anchor_md(no, "\n\n".join(parts)),
             "stats": stats,
-            "duration": round(time.time() - t0, 2),  # v0.6.8 可观测性:单页 OCR 耗时(秒)
+            "duration": round(time.time() - t0, 2),
         }
-        _log("page %d 完成: tables=%d formulas=%d textChars=%d (%.2fs)"
-             % (no, stats["tables"], stats["formulas"], stats["textChars"],
+        rot_tag = (" rot=%d°" % rot_deg) if rot_deg else ""
+        _log("page %d 完成%s: tables=%d formulas=%d textChars=%d (%.2fs)"
+             % (no, rot_tag, stats["tables"], stats["formulas"], stats["textChars"],
                 time.time() - t0))
         return res
     except Exception as e:
+        _ENGINE.end_page()
         _log("page %d 失败: %s" % (no, str(e)[:200]))
         return {"no": no, "error": str(e)[:300], "duration": round(time.time() - t0, 2)}
 
@@ -349,8 +386,13 @@ def _run_probe(pdf_path, pages_spec, scale):
         return 1
     t0 = time.time()
     try:
-        from paddleocr import LayoutDetection
-        layout = LayoutDetection(model_name="PP-DocLayout-L", threshold=LAYOUT_THRESHOLD)
+        if _ONNX_MODE:
+            use_cuda, use_dml = _detect_ort_gpu()
+            layout = _RapidLayoutAdapter(threshold=LAYOUT_THRESHOLD, threads=min(8, os.cpu_count() or 4),
+                                         use_cuda=use_cuda, use_dml=use_dml)
+        else:
+            from paddleocr import LayoutDetection
+            layout = LayoutDetection(model_name="PP-DocLayout-L", threshold=LAYOUT_THRESHOLD)
     except Exception as e:
         _emit({"event": "probe", "pages": [], "error": "版面模型加载失败: %s" % str(e)[:300]})
         return 1
@@ -401,6 +443,15 @@ def _run_ocr(pdf_path, args):
     total_eff = min(total, args.limit_pages) if args.limit_pages and args.limit_pages > 0 else total
     workers = args.workers or _default_workers()
     workers = max(1, int(workers))
+    # 若有可用 GPU,限制并发 worker <= 2 防多进程占满显存
+    if _ONNX_MODE:
+        use_cuda, use_dml = _detect_ort_gpu()
+        if (use_cuda or use_dml) and workers > 2:
+            workers = 2
+    # 未由父进程下发 DSH_OCR_THREADS 时,主进程自动按核数均分(防直调 CLI 时 ORT 线程超订)
+    if not os.environ.get("DSH_OCR_THREADS"):
+        cpu = os.cpu_count() or 4
+        os.environ["DSH_OCR_THREADS"] = str(max(1, cpu // workers))
     _emit({"event": "start", "total": total_eff})
 
     # -- 断点续跑状态
@@ -442,84 +493,65 @@ def _run_ocr(pdf_path, args):
     if skipped:
         _log("resume: 跳过已完成 %d 页,待处理 %d 页" % (skipped, len(todo)))
 
-    # -- 渲染阶段(主进程,复用 routing_ocr 的 _cap_max_side 口径)
-    t_render = time.time()
-    tasks = []
-    with tempfile.TemporaryDirectory(prefix="mdc-ocr-") as tmp_dir:
-        for no in range(1, total_eff + 1):
-            if page_status.get(str(no)) == "done":
-                continue
-            try:
-                img = _cap_max_side(pdf[no - 1].render(scale=args.scale).to_pil().convert("RGB"))
-                png = os.path.join(tmp_dir, "p-%02d.png" % no)
-                img.save(png, "PNG")
-                tasks.append((no, png))
-            except Exception as e:
-                msg = "第 %d 页渲染失败:%s" % (no, str(e)[:200])
-                _log(msg)
-                failed_no(no, msg)
-                _emit({"event": "page", "no": no,
-                       "md": _failed_page_md(no, e),
-                       "stats": {"tables": 0, "formulas": 0, "textChars": 0}})
+    # -- 并行 OCR 阶段(worker 内直接内存渲染 PDF,零临时 PNG 写盘,渲染与 OCR 完全并行)
+    pdf_abs = os.path.abspath(pdf_path)
+    t_ocr = time.time()
+    fatal = None
+    completed = 0
+    _log("启动 %d workers(threads=%s) 并行处理 %d 页..."
+         % (workers, os.environ.get("DSH_OCR_THREADS", "auto"), len(todo)))
+
+    def _handle(res):
+        nonlocal completed
+        no = res["no"]
+        st = res.get("stats") or {}
+        if st.get("formula_failed"):
+            _formula_failed_total[0] += int(st["formula_failed"])
+            if not _formula_failed_total[1] and st.get("formula_first_error"):
+                _formula_failed_total[1] = st["formula_first_error"]
+        if "error" in res:
+            msg = "第 %d 页处理失败:%s" % (no, res["error"][:200])
+            failed_no(no, msg)
+            _emit({"event": "page", "no": no,
+                   "md": _failed_page_md(no, res["error"]),
+                   "stats": {"tables": 0, "formulas": 0, "textChars": 0},
+                   "duration": res.get("duration")})
+        else:
+            done_no(no)
+            _emit({"event": "page", "no": no,
+                   "md": res["md"], "stats": res["stats"],
+                   "duration": res.get("duration")})
         persist()
-        _log("渲染完成 %d 页 (%.1fs),%d workers 模型加载中..."
-             % (len(tasks), time.time() - t_render, workers))
+        completed += 1
 
-        # -- 并行 OCR 阶段: imap_unordered + chunksize=1 逐页流式回传
-        #    --workers 1 走进程内顺序快速路径: 与 Pool(1) 语义一致但免去
-        #    spawn+管道开销,且兼容禁用命名管道的受限环境(容器/沙箱)与调试
-        t_ocr = time.time()
-        fatal = None
-        completed = 0
-
-        def _handle(res):
-            nonlocal completed
-            no = res["no"]
-            # v0.7.13: 公式失败在**主进程**汇总(逐页 stats 随 page 事件回来,
-            # worker 是独立进程,模块级累加器回不来)。
-            st = res.get("stats") or {}
-            if st.get("formula_failed"):
-                _formula_failed_total[0] += int(st["formula_failed"])
-                if not _formula_failed_total[1] and st.get("formula_first_error"):
-                    _formula_failed_total[1] = st["formula_first_error"]
-            if "error" in res:
-                msg = "第 %d 页处理失败:%s" % (no, res["error"][:200])
-                failed_no(no, msg)
-                _emit({"event": "page", "no": no,
-                       "md": _failed_page_md(no, res["error"]),
-                       "stats": {"tables": 0, "formulas": 0, "textChars": 0},
-                       "duration": res.get("duration")})
-            else:
-                done_no(no)
-                _emit({"event": "page", "no": no,
-                       "md": res["md"], "stats": res["stats"],
-                       "duration": res.get("duration")})
-            persist()
-            completed += 1
-
-        if tasks:
-            if workers == 1:
-                try:
-                    _init_worker()
-                    for res in (_ocr_page(t) for t in tasks):
+    if todo:
+        eff_workers = min(workers, len(todo))
+        if eff_workers == 1:
+            try:
+                _init_worker(pdf_abs, args.scale)
+                for res in (_ocr_page(no) for no in todo):
+                    _handle(res)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                fatal = "单进程执行异常: %s" % str(e)[:300]
+                _log(fatal)
+        else:
+            try:
+                with multiprocessing.Pool(
+                    processes=eff_workers,
+                    initializer=_init_worker,
+                    initargs=(pdf_abs, args.scale),
+                ) as pool:
+                    for res in pool.imap_unordered(_ocr_page, todo, chunksize=1):
                         _handle(res)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:
-                    fatal = "单进程执行异常: %s" % str(e)[:300]
-                    _log(fatal)
-            else:
-                try:
-                    with multiprocessing.Pool(processes=workers, initializer=_init_worker) as pool:
-                        for res in pool.imap_unordered(_ocr_page, tasks, chunksize=1):
-                            _handle(res)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:
-                    fatal = "进程池异常: %s" % str(e)[:300]
-                    _log(fatal)
-        _log("OCR 阶段完成: 本轮处理 %d/%d 页 (%.1fs)"
-             % (completed, len(tasks), time.time() - t_ocr))
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                fatal = "进程池异常: %s" % str(e)[:300]
+                _log(fatal)
+    _log("OCR 阶段完成: 本轮处理 %d/%d 页 (%.1fs)"
+         % (completed, len(todo), time.time() - t_ocr))
 
     # done.warnings 取自实时状态视图: 当前仍处 failed 的页(历史失败页若本轮
     # 重试成功,其警告已随 done_no 移除,不再出现)
